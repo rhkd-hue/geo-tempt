@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>지표면·지중온도 비교 대시보드</title>
+  <script src="https://cdn.plot.ly/plotly-2.30.0.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif; margin: 16px; }
+    .row { display: flex; gap: 16px; flex-wrap: wrap; align-items: flex-end; }
+    .card { border: 1px solid #ddd; border-radius: 10px; padding: 12px 14px; }
+    .card h2 { margin: 0 0 10px 0; font-size: 16px; }
+    label { display: block; font-size: 13px; margin-bottom: 6px; }
+    select, input[type="file"] { min-width: 260px; padding: 8px; }
+    .hint { color: #444; font-size: 13px; line-height: 1.45; max-width: 980px; }
+    #plot { width: 100%; height: 72vh; }
+    .small { font-size: 12px; color: #666; }
+  </style>
+</head>
+<body>
+  <h1>지역별 연도별·월별 지표면/지중온도 비교</h1>
+
+  <div class="hint card">
+    <h2>사용 방법</h2>
+    <ol>
+      <li>파이썬에서 수집한 DataFrame을 CSV로 저장한 뒤(예: <span class="small">df.to_csv("data.csv", index=False, encoding="utf-8-sig")</span>) 아래에서 CSV를 선택한다.</li>
+      <li>필수 컬럼: <b>지점명</b>, <b>시간</b>(YYYY-MM-DD 또는 YYYYMMDD), 그리고 온도 컬럼들(예: 평균지면온도, 평균5cm, 평균10cm, ... 평균5m).</li>
+      <li>여러 지역을 한 파일에 합쳐도 되고, 하나의 지역만 있어도 된다. 파일을 올리면 지역 목록이 자동 생성된다.</li>
+    </ol>
+  </div>
+
+  <div class="row" style="margin-top: 12px;">
+    <div class="card">
+      <h2>데이터</h2>
+      <label>CSV 파일 선택</label>
+      <input id="file" type="file" accept=".csv" />
+      <div id="fileStatus" class="small" style="margin-top:8px;"></div>
+    </div>
+
+    <div class="card">
+      <h2>비교 설정</h2>
+      <label>집계 단위</label>
+      <select id="agg">
+        <option value="month" selected>월별(월평균)</option>
+        <option value="year">연도별(연평균)</option>
+      </select>
+
+      <label style="margin-top:10px;">변수(온도 깊이) 선택</label>
+      <select id="vars" multiple size="8"></select>
+      <div class="small" style="margin-top:6px;">Ctrl(또는 Cmd)로 다중 선택</div>
+    </div>
+
+    <div class="card">
+      <h2>지역 선택</h2>
+      <label>지역(지점명)</label>
+      <select id="regions" multiple size="10"></select>
+      <div class="small" style="margin-top:6px;">Ctrl(또는 Cmd)로 다중 선택</div>
+    </div>
+
+    <div class="card">
+      <h2>표시 옵션</h2>
+      <label>결측 처리</label>
+      <select id="na">
+        <option value="drop" selected>결측 제외(권장)</option>
+        <option value="ffill">전값 채우기</option>
+      </select>
+
+      <label style="margin-top:10px;">라인 마커</label>
+      <select id="marker">
+        <option value="on" selected>표시</option>
+        <option value="off">미표시</option>
+      </select>
+    </div>
+  </div>
+
+  <div id="plot" class="card" style="margin-top: 12px;"></div>
+
+<script>
+let rawRows = [];
+let columns = [];
+let ready = false;
+
+const fileInput = document.getElementById('file');
+const statusEl = document.getElementById('fileStatus');
+const regionsSel = document.getElementById('regions');
+const varsSel = document.getElementById('vars');
+const aggSel = document.getElementById('agg');
+const naSel = document.getElementById('na');
+const markerSel = document.getElementById('marker');
+
+function uniq(arr) {
+  return [...new Set(arr)].filter(v => v !== undefined && v !== null && String(v).trim() !== "");
+}
+
+function parseDateToYMD(x) {
+  // Accept: "2025-01-31", "20250131", "2025/01/31"
+  if (!x) return null;
+  const s = String(x).trim();
+  if (/^\d{8}$/.test(s)) {
+    const y = s.slice(0,4), m = s.slice(4,6), d = s.slice(6,8);
+    return `${y}-${m}-${d}`;
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  if (/^\d{4}\/\d{2}\/\d{2}$/.test(s)) return s.replaceAll('/','-');
+  // Try Date parser
+  const dt = new Date(s);
+  if (isNaN(dt)) return null;
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth()+1).padStart(2,'0');
+  const d = String(dt.getDate()).padStart(2,'0');
+  return `${y}-${m}-${d}`;
+}
+
+function deriveFields(row) {
+  const ymd = parseDateToYMD(row['시간']);
+  if (!ymd) return null;
+  const [y, m, d] = ymd.split('-');
+  row.__ymd = ymd;
+  row.__year = y;
+  row.__month = `${y}-${m}`;
+  return row;
+}
+
+function toNumber(x) {
+  if (x === null || x === undefined) return NaN;
+  const s = String(x).trim();
+  if (s === "" || s.toLowerCase() === "nan") return NaN;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : NaN;
+}
+
+function groupAgg(rows, region, key, varName) {
+  // key is '__month' or '__year'
+  const map = new Map(); // k -> {sum, count}
+  for (const r of rows) {
+    if (r['지점명'] !== region) continue;
+    const k = r[key];
+    const v = toNumber(r[varName]);
+    if (!k) continue;
+    if (!Number.isFinite(v)) continue;
+    const cur = map.get(k) || {sum:0, count:0};
+    cur.sum += v; cur.count += 1;
+    map.set(k, cur);
+  }
+  const xs = [...map.keys()].sort();
+  const ys = xs.map(k => map.get(k).sum / map.get(k).count);
+  return {xs, ys};
+}
+
+function fillForward(xs, ys) {
+  let last = null;
+  const out = [];
+  for (let i=0;i<ys.length;i++){
+    const v = ys[i];
+    if (Number.isFinite(v)) { last = v; out.push(v); }
+    else { out.push(last); }
+  }
+  return out;
+}
+
+function getSelectedValues(selectEl) {
+  return [...selectEl.options].filter(o => o.selected).map(o => o.value);
+}
+
+function setOptions(selectEl, values, preselectFirstN=0) {
+  selectEl.innerHTML = "";
+  for (const v of values) {
+    const opt = document.createElement("option");
+    opt.value = v;
+    opt.textContent = v;
+    selectEl.appendChild(opt);
+  }
+  // Preselect
+  for (let i=0; i<Math.min(preselectFirstN, selectEl.options.length); i++) {
+    selectEl.options[i].selected = true;
+  }
+}
+
+function inferVariableColumns(cols) {
+  // candidate temperature columns: those starting with '평균' and not '지점명'/'시간'
+  return cols.filter(c => c !== '지점명' && c !== '시간' && c.startsWith('평균'));
+}
+
+function plot() {
+  if (!ready) return;
+
+  const regions = getSelectedValues(regionsSel);
+  const vars = getSelectedValues(varsSel);
+  const agg = aggSel.value;
+  const naMode = naSel.value;
+  const markerMode = markerSel.value;
+
+  if (regions.length === 0 || vars.length === 0) {
+    Plotly.newPlot('plot', [], {title: "지역과 변수를 선택해 주세요."});
+    return;
+  }
+
+  const key = (agg === "year") ? "__year" : "__month";
+  const traces = [];
+
+  for (const region of regions) {
+    for (const v of vars) {
+      const {xs, ys} = groupAgg(rawRows, region, key, v);
+      let yplot = ys;
+      if (naMode === "ffill") yplot = fillForward(xs, ys);
+
+      traces.push({
+        x: xs,
+        y: yplot,
+        mode: (markerMode === "on") ? "lines+markers" : "lines",
+        name: `${region} - ${v}`
+      });
+    }
+  }
+
+  const layout = {
+    title: (agg === "year") ? "연도별 평균 비교" : "월별 평균 비교",
+    xaxis: { title: (agg === "year") ? "연도" : "연-월" },
+    yaxis: { title: "온도 (°C)" },
+    legend: { orientation: "h" },
+    margin: { t: 60, r: 20, b: 80, l: 60 }
+  };
+
+  Plotly.newPlot('plot', traces, layout, {responsive: true});
+}
+
+[fileInput, regionsSel, varsSel, aggSel, naSel, markerSel].forEach(el => {
+  el.addEventListener('change', plot);
+});
+
+fileInput.addEventListener('change', () => {
+  const f = fileInput.files?.[0];
+  if (!f) return;
+
+  statusEl.textContent = "CSV 읽는 중...";
+  Papa.parse(f, {
+    header: true,
+    skipEmptyLines: true,
+    complete: (results) => {
+      rawRows = [];
+      const rows = results.data || [];
+      columns = results.meta.fields || [];
+
+      // Validate required columns
+      if (!columns.includes('지점명') || !columns.includes('시간')) {
+        statusEl.textContent = "필수 컬럼(지점명, 시간)을 찾지 못했습니다. CSV 헤더를 확인해 주세요.";
+        ready = false;
+        Plotly.newPlot('plot', [], {title: "CSV 헤더 오류"});
+        return;
+      }
+
+      // derive date fields
+      for (const r of rows) {
+        const rr = deriveFields(r);
+        if (rr) rawRows.push(rr);
+      }
+
+      const regions = uniq(rawRows.map(r => r['지점명']));
+      const vars = inferVariableColumns(columns);
+
+      setOptions(regionsSel, regions, Math.min(3, regions.length)); // 기본 3개 선택
+      setOptions(varsSel, vars, Math.min(2, vars.length));         // 기본 2개 선택
+
+      ready = true;
+      statusEl.textContent = `로드 완료: ${rawRows.length.toLocaleString()}행, 지역 ${regions.length}개, 변수 ${vars.length}개`;
+      plot();
+    },
+    error: () => {
+      statusEl.textContent = "CSV 파싱 중 오류가 발생했습니다.";
+      ready = false;
+    }
+  });
+});
+</script>
+</body>
+</html>
